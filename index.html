@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Chladni Visualizer — square plate, audio-reactive</title>
+<style>
+  :root { color-scheme: dark; }
+  html, body {
+    margin: 0; height: 100%; background: #0a0a0c; color: #d8d8dc;
+    font: 13px/1.5 ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    overflow: hidden;
+  }
+  #wrap { position: fixed; inset: 0; display: grid; place-items: center; }
+  canvas {
+    width: min(92vmin, 900px); height: min(92vmin, 900px);
+    border-radius: 4px; box-shadow: 0 0 60px rgba(120,160,255,0.08);
+    image-rendering: pixelated; background: #000;
+  }
+  #panel {
+    position: fixed; top: 14px; left: 14px; z-index: 10;
+    background: rgba(16,16,20,0.82); backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,0.08); border-radius: 8px;
+    padding: 12px 14px; max-width: 320px; user-select: none;
+  }
+  #panel h1 { font-size: 12px; margin: 0 0 8px; letter-spacing: 0.08em; text-transform: uppercase; color: #9fb4ff; font-weight: 600; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 6px 0; }
+  .row label { flex: 0 0 96px; color: #8a8a92; }
+  .row input[type=range] { flex: 1; accent-color: #6f8cff; }
+  .row .val { flex: 0 0 42px; text-align: right; color: #cfcfd6; }
+  button {
+    font: inherit; cursor: pointer; color: #e6e6ea;
+    background: #2a2f4a; border: 1px solid #3d4677; border-radius: 6px;
+    padding: 7px 12px; margin: 2px 4px 2px 0;
+  }
+  button:hover { background: #353c66; }
+  button.on { background: #3a6f4a; border-color: #4f9163; }
+  #status { margin-top: 8px; color: #707078; font-size: 11px; min-height: 1.4em; }
+  #err { color: #ff8a8a; white-space: pre-wrap; }
+  .hint { color: #606068; font-size: 11px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="panel">
+  <h1>Chladni — square plate</h1>
+  <div class="row">
+    <button id="mic">Use microphone</button>
+    <button id="synth" class="on">Test tone</button>
+  </div>
+  <div class="row">
+    <label>tone freq</label>
+    <input id="freq" type="range" min="60" max="1200" value="220" step="1">
+    <span class="val" id="freqv">220</span>
+  </div>
+  <div class="row">
+    <label>smoothing</label>
+    <input id="smooth" type="range" min="0" max="0.98" value="0.88" step="0.01">
+    <span class="val" id="smoothv">0.88</span>
+  </div>
+  <div class="row">
+    <label>line sharp</label>
+    <input id="sharp" type="range" min="2" max="80" value="26" step="1">
+    <span class="val" id="sharpv">26</span>
+  </div>
+  <div class="row">
+    <label>gain</label>
+    <input id="gain" type="range" min="0.2" max="6" value="2.2" step="0.1">
+    <span class="val" id="gainv">2.2</span>
+  </div>
+  <div id="status">initialising…</div>
+  <div class="hint">Sing low → big lazy loops. Go up top → fine filigree.
+  Bright lines are nodes (where sand settles).</div>
+  <div id="err"></div>
+</div>
+
+<script type="module">
+const GRID = 512;                 // plate resolution (GRID x GRID)
+const MODES_N = 6;                // m,n in 1..MODES_N
+const statusEl = document.getElementById('status');
+const errEl = document.getElementById('err');
+const canvas = document.getElementById('c');
+
+function fail(msg) { errEl.textContent = msg; statusEl.textContent = 'stopped.'; throw new Error(msg); }
+
+if (!navigator.gpu) fail('WebGPU not available. Use Chrome/Edge 113+ with hardware acceleration on, served over http(s) or file://.');
+
+// ---- build the list of active (m,n) modes (skip m==n, they vanish under the antisymmetric combo) ----
+const modes = [];
+for (let m = 1; m <= MODES_N; m++)
+  for (let n = 1; n <= MODES_N; n++)
+    if (m !== n) modes.push({ m, n, f: Math.sqrt(m*m + n*n) });
+// normalise mode "frequency" to 0..1 for spectrum mapping
+const fMin = Math.min(...modes.map(o => o.f)), fMax = Math.max(...modes.map(o => o.f));
+modes.forEach(o => o.fn = (o.f - fMin) / (fMax - fMin));
+const NMODES = modes.length;
+
+// ---- WebGPU setup ----
+const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+if (!adapter) fail('No WebGPU adapter (GPU) found.');
+const device = await adapter.requestDevice();
+device.lost.then(info => fail('Device lost: ' + info.message));
+
+const ctx = canvas.getContext('webgpu');
+const format = navigator.gpu.getPreferredCanvasFormat();
+// keep canvas backing store square at GRID for crisp 1:1 sand accumulation
+canvas.width = GRID; canvas.height = GRID;
+ctx.configure({ device, format, alphaMode: 'opaque' });
+
+// storage buffer: per-mode weights (f32), updated each frame from audio
+const weightBuf = device.createBuffer({
+  size: NMODES * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+});
+// uniform buffer: [gridSize, nmodes, sharpness, gain]
+const uniBuf = device.createBuffer({
+  size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+});
+// mode (m,n) table as a storage buffer of vec2<f32>
+const mnArray = new Float32Array(NMODES * 2);
+modes.forEach((o, i) => { mnArray[i*2] = o.m; mnArray[i*2+1] = o.n; });
+const mnBuf = device.createBuffer({
+  size: mnArray.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
+});
+device.queue.writeBuffer(mnBuf, 0, mnArray);
+
+// field buffer: GRID*GRID f32, written by compute, read by render
+const fieldBuf = device.createBuffer({
+  size: GRID * GRID * 4, usage: GPUBufferUsage.STORAGE,
+});
+
+// ---------------- compute shader: evaluate weighted antisymmetric mode sum ----------------
+const computeWGSL = /* wgsl */`
+struct Uni { grid: f32, nmodes: f32, sharp: f32, gain: f32 };
+@group(0) @binding(0) var<uniform> U: Uni;
+@group(0) @binding(1) var<storage, read> weights: array<f32>;
+@group(0) @binding(2) var<storage, read> mn: array<vec2<f32>>;
+@group(0) @binding(3) var<storage, read_write> field: array<f32>;
+
+const PI: f32 = 3.14159265359;
+
+@compute @workgroup_size(16, 16)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let g = u32(U.grid);
+  if (gid.x >= g || gid.y >= g) { return; }
+  let x = (f32(gid.x) + 0.5) / U.grid;   // 0..1 across plate
+  let y = (f32(gid.y) + 0.5) / U.grid;
+  let nm = u32(U.nmodes);
+
+  var acc: f32 = 0.0;
+  for (var i: u32 = 0u; i < nm; i = i + 1u) {
+    let w = weights[i];
+    if (w <= 0.0001) { continue; }
+    let m = mn[i].x;
+    let n = mn[i].y;
+    // antisymmetric square-plate Chladni combination
+    let term = cos(m*PI*x)*cos(n*PI*y) - cos(n*PI*x)*cos(m*PI*y);
+    acc = acc + w * term;
+  }
+  field[gid.y * g + gid.x] = acc;
+}`;
+
+const computeModule = device.createShaderModule({ code: computeWGSL });
+const computePipe = device.createComputePipeline({
+  layout: 'auto',
+  compute: { module: computeModule, entryPoint: 'main' },
+});
+const computeBind = device.createBindGroup({
+  layout: computePipe.getBindGroupLayout(0),
+  entries: [
+    { binding: 0, resource: { buffer: uniBuf } },
+    { binding: 1, resource: { buffer: weightBuf } },
+    { binding: 2, resource: { buffer: mnBuf } },
+    { binding: 3, resource: { buffer: fieldBuf } },
+  ],
+});
+
+// ---------------- render shader: fullscreen triangle, sand accumulation near |field|≈0 ----------------
+const renderWGSL = /* wgsl */`
+struct Uni { grid: f32, nmodes: f32, sharp: f32, gain: f32 };
+@group(0) @binding(0) var<uniform> U: Uni;
+@group(0) @binding(1) var<storage, read> field: array<f32>;
+
+struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> VOut {
+  // fullscreen triangle
+  var p = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  var o: VOut;
+  let xy = p[vi];
+  o.pos = vec4<f32>(xy, 0.0, 1.0);
+  o.uv = (xy * vec2<f32>(0.5, -0.5)) + vec2<f32>(0.5, 0.5);
+  return o;
+}
+
+@fragment
+fn fs(in: VOut) -> @location(0) vec4<f32> {
+  let g = u32(U.grid);
+  let ix = clamp(u32(in.uv.x * U.grid), 0u, g - 1u);
+  let iy = clamp(u32(in.uv.y * U.grid), 0u, g - 1u);
+  let v = field[iy * g + ix];
+  // brightness peaks where field crosses zero (nodal line = where sand settles)
+  let line = exp(-U.sharp * abs(v) * U.gain);
+  // subtle cool tint, slight bloom in the cores
+  let c = vec3<f32>(0.55, 0.72, 1.0);
+  let col = c * line + vec3<f32>(0.02, 0.02, 0.035);
+  return vec4<f32>(col, 1.0);
+}`;
+
+const renderModule = device.createShaderModule({ code: renderWGSL });
+const renderPipe = device.createRenderPipeline({
+  layout: 'auto',
+  vertex: { module: renderModule, entryPoint: 'vs' },
+  fragment: { module: renderModule, entryPoint: 'fs', targets: [{ format }] },
+  primitive: { topology: 'triangle-list' },
+});
+const renderBind = device.createBindGroup({
+  layout: renderPipe.getBindGroupLayout(0),
+  entries: [
+    { binding: 0, resource: { buffer: uniBuf } },
+    { binding: 1, resource: { buffer: fieldBuf } },
+  ],
+});
+
+// ---------------- audio ----------------
+let audioCtx = null, analyser = null, freqData = null, osc = null, micStream = null;
+let mode = 'synth';   // 'synth' | 'mic'
+
+const params = { freq: 220, smooth: 0.88, sharp: 26, gain: 2.2 };
+const smoothWeights = new Float32Array(NMODES);
+
+function ensureAudio() {
+  if (audioCtx) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 2048;
+  analyser.smoothingTimeConstant = 0.6;
+  freqData = new Float32Array(analyser.frequencyBinCount);
+}
+
+async function startSynth() {
+  ensureAudio(); await audioCtx.resume();
+  if (osc) { try { osc.stop(); } catch(e){} osc.disconnect(); }
+  osc = audioCtx.createOscillator();
+  const g = audioCtx.createGain(); g.gain.value = 0.25;
+  osc.type = 'sawtooth';            // rich harmonics so multiple modes light up
+  osc.frequency.value = params.freq;
+  osc.connect(g); g.connect(analyser); osc.start();
+  mode = 'synth';
+  document.getElementById('synth').classList.add('on');
+  document.getElementById('mic').classList.remove('on');
+  statusEl.textContent = 'test tone running.';
+}
+
+async function startMic() {
+  ensureAudio(); await audioCtx.resume();
+  try {
+    micStream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:false } });
+  } catch (e) { errEl.textContent = 'Mic denied: ' + e.message; return; }
+  if (osc) { try { osc.stop(); } catch(e){} osc.disconnect(); osc = null; }
+  const src = audioCtx.createMediaStreamSource(micStream);
+  src.connect(analyser);
+  mode = 'mic';
+  document.getElementById('mic').classList.add('on');
+  document.getElementById('synth').classList.remove('on');
+  statusEl.textContent = 'microphone live — sing!';
+}
+
+// map FFT spectrum onto per-mode weights by each mode's normalised frequency
+let tSeed = 0;
+function updateWeights() {
+  tSeed += 0.008;
+  if (!analyser || (audioCtx && audioCtx.state !== 'running')) {
+    // AUDIO-INDEPENDENT IDLE: gently rotate a few modes so the plate is always alive.
+    // This proves the GPU path works even with audio suspended/silent.
+    for (let i = 0; i < NMODES; i++) {
+      const phase = i * 1.7;
+      smoothWeights[i] = 0.5 * (0.5 + 0.5 * Math.sin(tSeed + phase)) *
+                         (i < 8 ? 1.0 : 0.25);   // favour low-order modes
+    }
+    device.queue.writeBuffer(weightBuf, 0, smoothWeights);
+    return;
+  }
+  analyser.getFloatFrequencyData(freqData);   // dB, ~ -140..0
+  const nyq = audioCtx.sampleRate / 2;
+  // we care about ~60..1500 Hz musically; map each mode's fn(0..1) into a log band there
+  const loHz = 60, hiHz = 1500;
+  const DB_FLOOR = -90, DB_CEIL = -20;   // realistic signal window above noise floor
+  let total = 0;
+  for (let i = 0; i < NMODES; i++) {
+    const fn = modes[i].fn;                          // 0..1
+    const hz = loHz * Math.pow(hiHz / loHz, fn);     // log spacing
+    const centre = Math.round(hz / nyq * freqData.length);
+    // sample a small neighbourhood so a single tone feeds several modes (superposition)
+    let db = -140;
+    for (let k = -2; k <= 2; k++) {
+      const b = Math.min(freqData.length - 1, Math.max(0, centre + k));
+      if (freqData[b] > db) db = freqData[b];
+    }
+    // map dB window → 0..1
+    let amp = (db - DB_FLOOR) / (DB_CEIL - DB_FLOOR);
+    amp = Math.min(1, Math.max(0, amp));
+    amp = amp * amp;                                 // contrast
+    const s = params.smooth;
+    // idle drift baseline keeps the plate alive when input is weak
+    const baseline = 0.12 * (0.5 + 0.5 * Math.sin(tSeed + i * 1.7)) * (i < 10 ? 1 : 0.3);
+    const target = Math.max(amp, baseline);
+    smoothWeights[i] = s * smoothWeights[i] + (1 - s) * target;
+    total += smoothWeights[i];
+  }
+  // gentle normalisation: keep overall field magnitude stable so brightness doesn't wash out,
+  // only the *pattern* responds to audio, not the exposure
+  if (total > 0.0001) {
+    const norm = Math.min(1, 3.0 / total);
+    if (norm < 1) for (let i = 0; i < NMODES; i++) smoothWeights[i] *= norm;
+  }
+  device.queue.writeBuffer(weightBuf, 0, smoothWeights);
+}
+
+// ---------------- frame loop ----------------
+const uniArr = new Float32Array(4);
+function frame() {
+  updateWeights();
+  uniArr[0] = GRID; uniArr[1] = NMODES; uniArr[2] = params.sharp; uniArr[3] = params.gain;
+  device.queue.writeBuffer(uniBuf, 0, uniArr);
+
+  const enc = device.createCommandEncoder();
+  const cp = enc.beginComputePass();
+  cp.setPipeline(computePipe); cp.setBindGroup(0, computeBind);
+  const wg = Math.ceil(GRID / 16);
+  cp.dispatchWorkgroups(wg, wg);
+  cp.end();
+
+  const rp = enc.beginRenderPass({
+    colorAttachments: [{
+      view: ctx.getCurrentTexture().createView(),
+      clearValue: { r: 0, g: 0, b: 0, a: 1 }, loadOp: 'clear', storeOp: 'store',
+    }],
+  });
+  rp.setPipeline(renderPipe); rp.setBindGroup(0, renderBind);
+  rp.draw(3); rp.end();
+
+  device.queue.submit([enc.finish()]);
+  requestAnimationFrame(frame);
+}
+
+// ---------------- UI wiring ----------------
+const bind = (id, key, fmt = v => v) => {
+  const el = document.getElementById(id), v = document.getElementById(id + 'v');
+  el.addEventListener('input', () => {
+    params[key] = parseFloat(el.value);
+    v.textContent = fmt(params[key]);
+    if (key === 'freq' && osc) osc.frequency.value = params.freq;
+  });
+};
+bind('freq', 'freq'); bind('smooth', 'smooth'); bind('sharp', 'sharp'); bind('gain', 'gain');
+document.getElementById('mic').addEventListener('click', startMic);
+document.getElementById('synth').addEventListener('click', startSynth);
+
+statusEl.textContent = `ready — ${NMODES} modes, ${GRID}² grid. Idle animation running; click a source for audio.`;
+document.getElementById('synth').classList.remove('on');
+frame();   // idle seed animates immediately; audio starts on button click
+</script>
+</body>
+</html>

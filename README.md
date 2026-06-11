@@ -13,7 +13,7 @@ Sing low → big lazy loops. Go up top → fine filigree.
 
 No build, no dependencies, no server. One file.
 
-1. Open `chladni.html` in Chrome or Edge 113+ (WebGPU required, hardware
+1. **[Open the live demo](https://matthewcarven.github.io/chladni-visualizer/)** — or open `chladni.html` locally in Chrome/Edge 113+ (WebGPU required, hardware
    acceleration on).
 2. It opens with an idle animation — the plate is always alive.
 3. Click **Test tone** and sweep the frequency slider, or **Use microphone**
